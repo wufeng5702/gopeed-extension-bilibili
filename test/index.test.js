@@ -36,7 +36,16 @@ function setup(options = {}) {
       calls.push({ kind: 'info', id });
       return {
         title: options.title ?? '测试',
-        pages: Array.from({ length: options.parts || 1 }, (_, i) => ({ cid: i + 100 })),
+        bvid: options.videoBvid,
+        aid: options.aid,
+        owner: options.owner,
+        ugc_season: options.collection ? { title: options.collection } : undefined,
+        ugcSeason: options.ugcSeason ? { title: options.ugcSeason } : undefined,
+        pages: Array.from({ length: options.parts || 1 }, (_, i) => ({
+          cid: i + 100,
+          page: i + 1,
+          part: options.pageParts?.[i],
+        })),
       };
     }
     async playurl(args) {
@@ -77,7 +86,13 @@ function setup(options = {}) {
   }
   const gopeed = {
     info: { identity: 'monkeyWie@bilibili' },
-    settings: { quality: 80, qualityFallback: 'best', cookie: ' session=secret ', ...options.settings },
+    settings: {
+      quality: 80,
+      qualityFallback: 'best',
+      cookie: ' session=secret ',
+      filenameTemplate: '{id}.{title}{p}.{resolution}',
+      ...options.settings,
+    },
     host: { env: { version: '2.0.0-beta.3', os: 'darwin', arch: 'arm64' } },
     events: Object.fromEntries(
       ['onResolve', 'onStart', 'onError'].map((key) => [
@@ -267,6 +282,242 @@ test('title budget adjusts to the resolution suffix and filename characters are 
   for (const file of res.files) assert.equal(Buffer.byteLength(file.name), 100);
   const sanitized = await setup({ title: '标题/测试:文件*名?' }).resolve();
   assert.equal(sanitized.files[0].name, `${bvid}.标题_测试_文件_名_.1080p.mp4`);
+});
+
+test('custom filename template renders uploader, collection, bvid, title and resolution in preview', async () => {
+  const h = setup({
+    title: '视频标题',
+    owner: { name: 'UP主' },
+    collection: '视频合集',
+    settings: { filenameTemplate: '{uploader} - {collection} - {bvid} - {title} [{resolution}]' },
+  });
+  const res = await h.resolve();
+  assert.equal(res.files[0].name, 'UP主 - 视频合集 - BV1BJ4m1e7g8 - 视频标题 [1080p].mp4');
+});
+
+test('template renders part placeholders and keeps unknown placeholders literal', async () => {
+  const h = setup({
+    title: '总标题',
+    parts: 2,
+    pageParts: ['第一P', '第二P'],
+    settings: { filenameTemplate: '{id} - {bvid} - {part} - {p} - {unknown}' },
+  });
+  const res = await h.resolve();
+  assert.deepEqual(
+    Array.from(res.files, (file) => file.name),
+    [`${bvid} - ${bvid} - 第一P - (P1) - {unknown}.mp4`, `${bvid} - ${bvid} - 第二P - (P2) - {unknown}.mp4`]
+  );
+  const single = await setup({ title: '单P', settings: { filenameTemplate: '{title}{p}' } }).resolve();
+  assert.equal(single.files[0].name, '单P.mp4');
+});
+
+test('template {id} keeps the AV id for AV links while {bvid} uses the API bvid', async () => {
+  const h = setup({
+    videoBvid: bvid,
+    settings: { filenameTemplate: '{id} - {bvid}' },
+  });
+  const ctx = { req: { url: 'https://www.bilibili.com/video/av170001' } };
+  await h.handlers.onResolve(ctx);
+  assert.equal(ctx.res.files[0].name, `av170001 - ${bvid}.mp4`);
+});
+
+test('template slash creates relative directories in files[].path while keeping the root folder behavior', async () => {
+  const template = '{uploader}/{collection}/{bvid} - {title}{p}';
+  const h = setup({
+    title: '标题',
+    parts: 2,
+    owner: { name: 'UP主' },
+    collection: '视频合集',
+    settings: { filenameTemplate: template },
+  });
+  const res = await h.resolve();
+  assert.equal(res.name, '标题');
+  assert.deepEqual(
+    Array.from(res.files, (file) => file.path),
+    ['UP主/视频合集', 'UP主/视频合集']
+  );
+  assert.deepEqual(
+    Array.from(res.files, (file) => file.name),
+    [`${bvid} - 标题(P1).mp4`, `${bvid} - 标题(P2).mp4`]
+  );
+
+  const single = await setup({
+    title: '单P',
+    owner: { name: 'UP主' },
+    collection: '视频合集',
+    settings: { filenameTemplate: '{uploader}/{collection}/{title}' },
+  }).resolve();
+  assert.equal(Object.hasOwn(single, 'name'), false);
+  assert.equal(single.files[0].path, 'UP主/视频合集');
+  assert.equal(single.files[0].name, '单P.mp4');
+});
+
+test('template skips empty and unsafe path segments and sanitizes each segment', async () => {
+  const h = setup({
+    title: '标?题.',
+    owner: { name: ' UP:主 ' },
+    collection: '',
+    settings: { filenameTemplate: '/{uploader}//{collection}/../{bvid} - {title}/' },
+  });
+  const res = await h.resolve();
+  assert.equal(res.files[0].path, 'UP_主');
+  assert.equal(res.files[0].name, `${bvid} - 标_题.mp4`);
+});
+
+test('empty placeholders remove leftover separators without touching field text', async () => {
+  const hyphen = await setup({
+    title: '标 - 题',
+    owner: { name: 'UP主' },
+    collection: '',
+    settings: { filenameTemplate: '{uploader} - {collection} - {title}' },
+  }).resolve();
+  assert.equal(hyphen.files[0].name, 'UP主 - 标 - 题.mp4');
+
+  const underscore = await setup({
+    title: '标题',
+    owner: { name: 'UP主' },
+    collection: '',
+    settings: { filenameTemplate: '{uploader}_{collection}_{title}' },
+  }).resolve();
+  assert.equal(underscore.files[0].name, 'UP主_标题.mp4');
+
+  const allLeadingEmpty = await setup({
+    title: '标题',
+    settings: { filenameTemplate: '{uploader}_{collection}_{title}' },
+  }).resolve();
+  assert.equal(allLeadingEmpty.files[0].name, '标题.mp4');
+
+  const directory = await setup({
+    title: '标题',
+    owner: { name: 'UP主' },
+    collection: '',
+    settings: { filenameTemplate: '{uploader} - {collection}/{title}' },
+  }).resolve();
+  assert.equal(directory.files[0].path, 'UP主');
+  assert.equal(directory.files[0].name, '标题.mp4');
+});
+
+test('empty placeholders keep the template separator style and leave unrelated literals alone', async () => {
+  const noSpaces = await setup({
+    title: '标题',
+    owner: { name: 'UP主' },
+    collection: '',
+    settings: { filenameTemplate: '{uploader}-{collection}-{title}' },
+  }).resolve();
+  assert.equal(noSpaces.files[0].name, 'UP主-标题.mp4');
+
+  const triples = await setup({
+    title: '标题',
+    owner: { name: 'UP主' },
+    settings: { filenameTemplate: '{uploader} --- {title}{p}' },
+  }).resolve();
+  assert.equal(triples.files[0].name, 'UP主 --- 标题.mp4');
+
+  const leadingLiteral = await setup({
+    title: '标题',
+    collection: '',
+    settings: { filenameTemplate: '- {title} - {collection}' },
+  }).resolve();
+  assert.equal(leadingLiteral.files[0].name, '- 标题.mp4');
+
+  const unrelated = await setup({
+    title: '标题',
+    owner: { name: 'UP主' },
+    collection: '',
+    settings: { filenameTemplate: '{uploader} --- {collection} {title}' },
+  }).resolve();
+  assert.equal(unrelated.files[0].name, 'UP主 --- 标题.mp4');
+});
+
+test('camelCase ugcSeason and missing part fields are supported', async () => {
+  const collection = await setup({
+    title: '标题',
+    ugcSeason: '驼峰合集',
+    settings: { filenameTemplate: '{collection}/{title}' },
+  }).resolve();
+  assert.equal(collection.files[0].path, '驼峰合集');
+  assert.equal(collection.files[0].name, '标题.mp4');
+
+  const missingPart = await setup({
+    title: '标题',
+    owner: { name: 'UP主' },
+    settings: { filenameTemplate: '{uploader} - {part} - {title}' },
+  }).resolve();
+  assert.equal(missingPart.files[0].name, 'UP主 - 标题.mp4');
+});
+
+test('template limits every directory segment and filename to 100 UTF-8 bytes by shrinking text fields', async () => {
+  const h = setup({
+    title: '中文标题😀'.repeat(40),
+    owner: { name: 'UP主'.repeat(40) },
+    collection: '合集'.repeat(40),
+    parts: 2,
+    settings: { filenameTemplate: '{uploader}/{collection}/{bvid} - {title}{p} - {resolution}' },
+  });
+  const res = await h.resolve();
+  for (const [index, file] of res.files.entries()) {
+    const pathSegments = file.path.split('/');
+    assert.equal(pathSegments.length, 2);
+    for (const segment of [...pathSegments, file.name]) {
+      assert.ok(Buffer.byteLength(segment, 'utf8') <= 100);
+      assert.equal(Buffer.from(segment, 'utf8').toString('utf8'), segment);
+    }
+    assert.ok(pathSegments[0].startsWith('UP主'));
+    assert.ok(pathSegments[1].startsWith('合集'));
+    assert.ok(file.name.startsWith(`${bvid} - 中文标题😀`));
+    assert.ok(file.name.endsWith(`(P${index + 1}) - 1080p.mp4`));
+  }
+});
+
+test('template truncates long literal path segments and preserves the mp4 extension', async () => {
+  const h = setup({
+    title: '标题',
+    settings: { filenameTemplate: `${'a'.repeat(120)}/{title}` },
+  });
+  const res = await h.resolve();
+  assert.equal(res.files[0].path, 'a'.repeat(100));
+  assert.equal(res.files[0].name, '标题.mp4');
+
+  const longName = await setup({
+    title: '标题',
+    settings: { filenameTemplate: `{title}/${'b'.repeat(120)}` },
+  }).resolve();
+  assert.equal(longName.files[0].path, '标题');
+  assert.equal(longName.files[0].name, `${'b'.repeat(96)}.mp4`);
+
+  const trailingSpace = await setup({
+    title: '标题',
+    settings: { filenameTemplate: `${'a '.repeat(60)}/{title}` },
+  }).resolve();
+  assert.equal(trailingSpace.files[0].path, 'a '.repeat(50).trimEnd());
+
+  const trailingDot = await setup({
+    title: '标题',
+    settings: { filenameTemplate: `${'a.'.repeat(60)}/{title}` },
+  }).resolve();
+  assert.equal(
+    trailingDot.files[0].path,
+    'a.'
+      .repeat(50)
+      .trimEnd()
+      .replace(/[. ]+$/g, '')
+  );
+});
+
+test('missing, empty or invalid filename template falls back to the default naming', async () => {
+  for (const template of [undefined, '', '   ', '/', '///', '{collection}', '{uploader}/{collection}']) {
+    const res = await setup({ title: '测试', settings: { filenameTemplate: template } }).resolve();
+    assert.equal(res.files[0].name, `${bvid}.测试.1080p.mp4`);
+    assert.equal(Object.hasOwn(res.files[0], 'path'), false);
+  }
+});
+
+test('template does not duplicate an existing mp4 extension or change its case', async () => {
+  const lower = await setup({ title: '测试', settings: { filenameTemplate: '{title}.mp4' } }).resolve();
+  assert.equal(lower.files[0].name, '测试.mp4');
+
+  const upper = await setup({ title: '测试', settings: { filenameTemplate: '{title}.MP4' } }).resolve();
+  assert.equal(upper.files[0].name, '测试.MP4');
 });
 
 test('refresh preserves the named quality and rejects a silent downgrade after Cookie/permissions change', async () => {

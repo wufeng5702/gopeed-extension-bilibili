@@ -118,8 +118,16 @@ gopeed.events.onResolve(async (ctx) => {
       labels.selectedQuality = tracks.quality;
       labels.resolution = tracks.resolution;
       const blobUrl = await createMergedURL(labels);
+      const filename = videoFilename(filenameId, info.title, tracks.resolution, {
+        bvid: info.bvid || videoId.bvid,
+        uploader: info.owner?.name || '',
+        collection: info.ugc_season?.title || info.ugcSeason?.title || '',
+        part: info.pages[p]?.part || '',
+        p: isMultiPart ? `(P${p + 1})` : '',
+      });
       files.push({
-        name: videoFilename(filenameId, info.title, tracks.resolution, isMultiPart ? p + 1 : undefined),
+        name: filename.name,
+        ...(filename.path ? { path: filename.path } : {}),
         req: { url: blobUrl, rawUrl: ctx.req.url, labels },
       });
     }
@@ -195,23 +203,129 @@ function selectTrack(tracks, quality) {
   );
 }
 
-function videoFilename(id, title, resolution, part) {
-  const prefix = `${id}.`;
-  const suffix = `${part === undefined ? '' : `(P${part})`}.${resolution}.mp4`;
-  const encoder = new TextEncoder();
-  // Gopeed truncates filenames to 100 UTF-8 bytes, preserving only the final extension.
-  // Reserve the ID, part and resolution first so it never clips those fields.
-  let remaining = 100 - encoder.encode(prefix + suffix).length;
-  let clippedTitle = '';
-  // eslint-disable-next-line no-control-regex -- Control characters are invalid in filenames.
-  const safeTitle = title.replace(/[<>:"/\\|?*\u0000-\u001f]/g, '_');
-  for (const character of safeTitle) {
-    const size = encoder.encode(character).length;
-    if (size > remaining) break;
-    clippedTitle += character;
-    remaining -= size;
+function placeholderValue(values, key) {
+  return Object.hasOwn(values, key) ? String(values[key] ?? '') : null;
+}
+
+function renderTemplateSegment(segment, values) {
+  const tokens = [];
+  let cursor = 0;
+  for (const match of segment.matchAll(/\{(\w+)\}/g)) {
+    if (match.index > cursor) tokens.push({ kind: 'literal', text: segment.slice(cursor, match.index) });
+    const value = placeholderValue(values, match[1]);
+    tokens.push(value === null ? { kind: 'verbatim', text: match[0] } : { kind: 'value', text: value });
+    cursor = match.index + match[0].length;
   }
-  return prefix + clippedTitle + suffix;
+  if (cursor < segment.length) tokens.push({ kind: 'literal', text: segment.slice(cursor) });
+
+  const isSeparator = (token) => token?.kind === 'literal' && /^[\s\-_.]+$/.test(token.text);
+  const isEmptyValue = (token) => token?.kind === 'value' && token.text === '';
+  const output = [];
+  let index = 0;
+  while (index < tokens.length) {
+    if (!isSeparator(tokens[index]) && !isEmptyValue(tokens[index])) {
+      output.push(tokens[index]);
+      index++;
+      continue;
+    }
+    const start = index;
+    let firstSeparator = null;
+    let hasEmpty = false;
+    while (index < tokens.length && (isSeparator(tokens[index]) || isEmptyValue(tokens[index]))) {
+      if (isEmptyValue(tokens[index])) hasEmpty = true;
+      else if (!firstSeparator) firstSeparator = tokens[index];
+      index++;
+    }
+    if (!hasEmpty) {
+      output.push(...tokens.slice(start, index));
+    } else if (output.length > 0 && index < tokens.length && firstSeparator) {
+      output.push(firstSeparator);
+    }
+  }
+  return output.map((token) => token.text).join('');
+}
+
+function sanitizePathSegment(value) {
+  return (
+    value
+      // eslint-disable-next-line no-control-regex -- Control characters are invalid in filenames.
+      .replace(/[<>:"/\\|?*\u0000-\u001f]/g, '_')
+      .trim()
+      .replace(/[. ]+$/g, '')
+  );
+}
+
+const TEXT_FIELDS = ['title', 'uploader', 'collection', 'part'];
+const utf8Encoder = new TextEncoder();
+
+function utf8Length(value) {
+  return utf8Encoder.encode(value).length;
+}
+
+function clipUtf8(value, maxBytes) {
+  let result = '';
+  let bytes = 0;
+  for (const character of value) {
+    const size = utf8Encoder.encode(character).length;
+    if (bytes + size > maxBytes) break;
+    result += character;
+    bytes += size;
+  }
+  return result;
+}
+
+function renderBoundedSegment(segment, values, limit, withExtension) {
+  const keys = TEXT_FIELDS.filter((key) => {
+    const value = placeholderValue(values, key);
+    return segment.includes(`{${key}}`) && value !== null && value.length > 0;
+  });
+  const local = { ...values };
+  for (const key of keys) local[key] = clipUtf8(String(local[key]), limit);
+  const render = () => {
+    const base = renderPathSegment(segment, local);
+    return withExtension && !base.toLowerCase().endsWith('.mp4') ? `${base}.mp4` : base;
+  };
+  let result = render();
+  while (utf8Length(result) > limit) {
+    let longestKey = null;
+    let longestSize = 0;
+    for (const key of keys) {
+      const size = utf8Length(local[key]);
+      if (size > longestSize) {
+        longestKey = key;
+        longestSize = size;
+      }
+    }
+    if (!longestKey) break;
+    local[longestKey] = [...local[longestKey]].slice(0, -1).join('');
+    result = render();
+  }
+  if (utf8Length(result) <= limit) return result;
+  if (!withExtension) return clipUtf8(result, limit).replace(/[. ]+$/g, '');
+  const extension = result.slice(-4);
+  const body = result.slice(0, -4).replace(/[. ]+$/g, '');
+  return clipUtf8(body, limit - utf8Length(extension)) + extension;
+}
+
+function renderPathSegment(segment, values) {
+  return sanitizePathSegment(renderTemplateSegment(segment, values));
+}
+
+const DEFAULT_FILENAME_TEMPLATE = '{id}.{title}{p}.{resolution}';
+
+function renderFilenameTemplate(template, values) {
+  const segments = template.split('/').filter((segment) => renderPathSegment(segment, values) !== '');
+  if (!segments.length) return null;
+  const filename = renderBoundedSegment(segments.pop(), values, 100, true);
+  const directories = segments.map((segment) => renderBoundedSegment(segment, values, 100, false)).filter(Boolean);
+  const path = directories.join('/');
+  return path ? { name: filename, path } : { name: filename };
+}
+
+function videoFilename(id, title, resolution, fields = {}) {
+  const values = { id, title, resolution, ...fields };
+  const template = gopeed.settings.filenameTemplate?.trim() || DEFAULT_FILENAME_TEMPLATE;
+  return renderFilenameTemplate(template, values) || renderFilenameTemplate(DEFAULT_FILENAME_TEMPLATE, values);
 }
 
 function trackResolution(track) {

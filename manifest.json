@@ -114,6 +114,13 @@
       "value": false
     },
     {
+      "name": "filenameTemplate",
+      "title": "文件名模板",
+      "description": "占位符：{uploader} UP主、{collection} 合集、{bvid} BV号、{title} 标题、{part} 分P标题、{p} 分P标记、{resolution} 画质、{id} 视频ID。可用 / 分隔目录，例如 {uploader}/{collection}/{bvid} - {title}；扩展名 .mp4 自动追加。",
+      "type": "string",
+      "value": "{id}.{title}{p}.{resolution}"
+    },
+    {
       "name": "cookie",
       "title": "网站 Cookie",
       "description": "Cookie 可以通过浏览器开发者工具获取",
